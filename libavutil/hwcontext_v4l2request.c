@@ -19,6 +19,7 @@
 #include "config.h"
 
 #include <fcntl.h>
+#include <string.h>
 #include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <sys/ioctl.h>
@@ -41,9 +42,16 @@ typedef struct V4L2RequestVideoDecoder {
     int nb_pixelformats;
 } V4L2RequestVideoDecoder;
 
+enum {
+    V4L2REQUEST_CACHE_HINTS_AUTO = 0,
+    V4L2REQUEST_CACHE_HINTS_ALWAYS,
+    V4L2REQUEST_CACHE_HINTS_NEVER,
+};
+
 typedef struct V4L2RequestDeviceContext {
     V4L2RequestVideoDecoder *decoders;
     int nb_decoders;
+    int cache_hints;
 } V4L2RequestDeviceContext;
 
 typedef struct V4L2RequestFramesContext {
@@ -209,9 +217,33 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
                                      AVDictionary *opts, int flags)
 {
     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
+    AVDictionaryEntry *entry;
 
     hwctx->decoders = NULL;
     hwctx->nb_decoders = 0;
+    hwctx->cache_hints = V4L2REQUEST_CACHE_HINTS_AUTO;
+
+    // "cache_hints" device option: auto (default) / always / never.
+    // Controls whether CAPTURE buffers are allowed to request
+    // V4L2_MEMORY_FLAG_NON_COHERENT when the driver supports it. "auto"
+    // and "always" currently behave the same (there is no cheap way to
+    // know ahead of allocation whether a given stream's frames will ever
+    // be read back by the CPU); "never" opts back into the old always-
+    // coherent allocation, e.g. for a zero-copy decode-to-display
+    // pipeline that would rather avoid the extra per-frame DQBUF cache
+    // invalidate than pay it for a buffer it never reads from the CPU.
+    entry = av_dict_get(opts, "cache_hints", NULL, 0);
+    if (entry) {
+        if (!strcmp(entry->value, "auto"))
+            hwctx->cache_hints = V4L2REQUEST_CACHE_HINTS_AUTO;
+        else if (!strcmp(entry->value, "always"))
+            hwctx->cache_hints = V4L2REQUEST_CACHE_HINTS_ALWAYS;
+        else if (!strcmp(entry->value, "never"))
+            hwctx->cache_hints = V4L2REQUEST_CACHE_HINTS_NEVER;
+        else
+            av_log(hwdev, AV_LOG_WARNING,
+                   "Unknown cache_hints value '%s', using 'auto'\n", entry->value);
+    }
 
     // TODO: enumerate V4L2 Request API capable video decoders
     //       and fill hwctx->decoders and hwctx->nb_decoders,
@@ -790,6 +822,7 @@ static AVBufferRef *v4l2request_capture_buffer_alloc(void *opaque, size_t size)
     AVHWFramesContext *hwfc = opaque;
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+    V4L2RequestDeviceContext *device_hwctx = hwfc->device_ctx->hwctx;
     uint32_t flags = 0;
 
 #if defined(V4L2_MEMORY_FLAG_NON_COHERENT)
@@ -797,7 +830,9 @@ static AVBufferRef *v4l2request_capture_buffer_alloc(void *opaque, size_t size)
     // non-coherent (cached) memory when the driver supports it, instead of
     // the always-coherent (write-combined) default, since write-combined
     // reads are far slower than a cached read plus a DQBUF-time invalidate.
-    if (fctxi->capture.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS)
+    // See the "cache_hints" device option for how to opt out.
+    if (device_hwctx->cache_hints != V4L2REQUEST_CACHE_HINTS_NEVER &&
+        (fctxi->capture.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS))
         flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
 #endif
 
