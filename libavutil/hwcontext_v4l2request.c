@@ -720,7 +720,8 @@ static int v4l2request_open_decoder(AVHWFramesContext *hwfc)
 }
 
 static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
-                                                  struct v4l2_format *format)
+                                                  struct v4l2_format *format,
+                                                  uint32_t flags)
 {
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
@@ -728,6 +729,9 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
         .count = 1,
         .memory = V4L2_MEMORY_MMAP,
         .format = *format,
+#if defined(V4L2_MEMORY_FLAG_NON_COHERENT)
+        .flags = flags,
+#endif
     };
     struct v4l2_buffer *buffer;
     uint8_t num_planes;
@@ -756,6 +760,14 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
         goto fail;
     }
 
+#if defined(V4L2_MEMORY_FLAG_NON_COHERENT)
+    if (flags & V4L2_MEMORY_FLAG_NON_COHERENT)
+        av_log(hwfc, AV_LOG_VERBOSE,
+               "Buffer of type %d allocated %s non-coherent memory\n",
+               buffer->type,
+               (buffers.flags & V4L2_MEMORY_FLAG_NON_COHERENT) ? "with" : "without");
+#endif
+
     buffer->memory = buffers.memory;
     buffer->index = buffers.index;
 
@@ -778,8 +790,18 @@ static AVBufferRef *v4l2request_capture_buffer_alloc(void *opaque, size_t size)
     AVHWFramesContext *hwfc = opaque;
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+    uint32_t flags = 0;
 
-    return v4l2request_v4l2_buffer_alloc(hwfc, &fctxi->capture.format);
+#if defined(V4L2_MEMORY_FLAG_NON_COHERENT)
+    // Decoded frames are only ever read by the CPU (hwdownload); request
+    // non-coherent (cached) memory when the driver supports it, instead of
+    // the always-coherent (write-combined) default, since write-combined
+    // reads are far slower than a cached read plus a DQBUF-time invalidate.
+    if (fctxi->capture.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS)
+        flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
+#endif
+
+    return v4l2request_v4l2_buffer_alloc(hwfc, &fctxi->capture.format, flags);
 }
 
 static AVBufferRef *v4l2request_output_buffer_alloc(void *opaque, size_t size)
@@ -788,7 +810,7 @@ static AVBufferRef *v4l2request_output_buffer_alloc(void *opaque, size_t size)
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
 
-    return v4l2request_v4l2_buffer_alloc(hwfc, &fctxi->output.format);
+    return v4l2request_v4l2_buffer_alloc(hwfc, &fctxi->output.format, 0);
 }
 
 static void v4l2request_frame_free(void *opaque, uint8_t *data)
